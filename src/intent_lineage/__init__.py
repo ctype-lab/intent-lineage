@@ -1,10 +1,20 @@
 """Versioned user goals and their results. No domain adapters or executors."""
 
-from .archive import Receipt, export_history, read_overview, restore, save
+from .archive import (
+    Entry,
+    Receipt,
+    export_history,
+    open_entries,
+    read_entries,
+    read_overview,
+    restore,
+    save,
+)
 from .history import Goal, Lineage, Result, StaleResult, State, Ticket
 from .overview import Overview, Page, PageTooSmall, TaskRow
 
 __all__ = [
+    "Entry",
     "Goal",
     "Lineage",
     "Overview",
@@ -17,6 +27,8 @@ __all__ = [
     "TaskRow",
     "Ticket",
     "export_history",
+    "open_entries",
+    "read_entries",
     "read_overview",
     "restore",
     "save",

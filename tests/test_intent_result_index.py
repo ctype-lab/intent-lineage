@@ -112,6 +112,8 @@ def test_reread_failure_cannot_fabricate_a_result(tmp_path, monkeypatch, damage)
 
     from dataclasses import replace
 
+    # Force a collision so this case always exercises the exact reread.
+    monkeypatch.setattr(archive, "_output_hash", lambda data, refs: 0)
     monkeypatch.setattr(archive._ResultPosition, "load", simulate)
     with pytest.raises(ValueError, match="history event 5") as exc:
         read_overview(path)
@@ -136,3 +138,34 @@ def test_one_recent_body_avoids_extra_reads(tmp_path, monkeypatch):
 
     monkeypatch.setattr(archive._ResultPosition, "load", unexpected)
     assert read_overview(path) == g.overview()
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_interleaved_equal_values_and_changed_evidence(
+    tmp_path, monkeypatch, collision
+):
+    from intent_lineage import archive
+
+    path = tmp_path / "schedule.db"
+    g = Lineage("calendar")
+    for key in ["a", "b"]:
+        g.set_goal(key, "hours")
+    for value, evidence in [(9, "early"), (9, "late"), (10, "late"), (9, "early")]:
+        for key in ["a", "b"]:
+            g.record(g.begin(key), value, evidence=[evidence])
+    receipt = save(g, path)
+    before = path.read_bytes()
+    calls = []
+    original = archive._ResultPosition.load
+
+    def observe(self, db):
+        calls.append(self.seq)
+        return original(self, db)
+
+    monkeypatch.setattr(archive._ResultPosition, "load", observe)
+    if collision:
+        monkeypatch.setattr(archive, "_output_hash", lambda data, refs: 0)
+    assert read_overview(path, receipt) == g.overview()
+    assert calls == (list(range(3, 9)) if collision else [])
+    assert path.read_bytes() == before
+    assert restore(path, receipt).history() == g.history()

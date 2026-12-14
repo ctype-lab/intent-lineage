@@ -4,10 +4,10 @@
 
 ## 설치
 
-[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.5.0.post1)에서 설치 파일과 체크섬을 받을 수 있다.
+[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.7.0)에서 설치 파일과 체크섬을 받을 수 있다.
 
 ```sh
-python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.5.0.post1/intent_lineage-0.5.0.post1-py3-none-any.whl
+python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.7.0/intent_lineage-0.7.0-py3-none-any.whl
 ```
 
 ## 입력이 달라진 결과 찾기
@@ -77,6 +77,32 @@ with TemporaryDirectory() as folder:
 - 페이지 한도는 헤더와 행을 포함한 UTF-8 JSON 전체에 적용된다. 한 행도 들어가지 않으면 `PageTooSmall.required`로 필요한 최소 바이트 수를 확인할 수 있다. 철회한 업무는 상태별 건수에만 포함된다.
 - `read_overview()`는 파일 전체의 체크섬을 검증하고 같은 읽기 트랜잭션에서 선택한 시점까지 재생한다. 과거 본문을 전부 보유하지 않지만 읽기 시간은 이력 길이에 따라 늘어난다. 페이지 크기가 프로세스의 메모리 상한을 뜻하지는 않는다.
 - 장기 보관에는 영구 경로를 사용하고 영수증은 별도로 보관한다. `restore()`로 전체 프로젝트를 복원할 수 있다. 이전 판본에서 갈라진 이력을 저장할 때는 새 파일을 사용한다.
+
+## 영수증으로 원본 확인하기
+
+한 번에 조회할 ID를 알고 있다면 `read_entries`를 쓴다. 같은 판본을 여러 번 살펴보려면 `open_entries`로 임시 사본을 만들 수 있다. 앞의 배송 예제에 이어 실행한다.
+
+```python
+from intent_lineage import open_entries, read_entries
+
+with TemporaryDirectory() as folder:
+    archive = Path(folder) / "later.sqlite3"
+    edition = save(project, archive)
+    current = project.state("median").current
+    sample_id = dict(current.inputs)["sample"]
+    result, sample = read_entries(archive, edition, [current.id, sample_id])
+    assert result.event.value == 12 and result.is_current
+    assert sample.event.evidence == ("sheet-2",)
+
+    with open_entries(archive, edition) as lookup:
+        saved, = lookup([current.id])
+        source, = lookup([dict(saved.event.inputs)["sample"]])
+        assert (saved, source) == (result, sample)
+```
+
+조회 결과는 요청 순서대로 반환된다. `position`은 1부터 세는 사건 위치이고 `is_current`는 해당 판본에서의 유효 여부다. 요청 안에서 중복된 ID와 형식 오류는 `ValueError`, 해당 판본에 없는 ID는 `KeyError`가 발생한다. 일부만 반환하지 않는다.
+
+임시 사본은 검증을 마치고 원본을 닫은 뒤 같은 스레드의 `with` 블록 안에서만 조회할 수 있다. 원본에 새 결과를 추가해도 사본은 그대로다. 선택한 판본 전체와 색인을 임시 파일에 기록하며, tmpfs에서는 이 파일도 메모리를 사용한다. 블록이 끝나면 정리하지만 강제 종료 시에는 파일이 남을 수 있다. 암호화나 안전 삭제가 필요하면 임시 사본을 만들지 않는 `read_entries`를 이용한다.
 
 ## 예제와 테스트
 

@@ -85,6 +85,9 @@ class Result:
     evidence: tuple[str, ...]
     data: str
 
+    def _matching_result(self, data: str, refs: tuple[str, ...]) -> "Result | None":
+        return self if self.data == data and self.evidence == refs else None
+
     @property
     def value(self):
         """Return a new copy, including nested lists and objects."""
@@ -245,13 +248,10 @@ class Lineage:
             ):
                 raise StaleResult("goal or inputs changed")
             current = self._current.get(key)
-            if (
-                current
-                and current.data == data
-                and current.evidence == refs
-                and ticket.previous in (current.previous, current.id)
-            ):
-                return current
+            if current:
+                match = current._matching_result(data, refs)
+                if match and ticket.previous in (match.previous, match.id):
+                    return match
             previous = self._last.get(key)
             if ticket.previous != (previous.id if previous else None):
                 raise StaleResult("another result was recorded")

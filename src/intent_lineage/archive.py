@@ -3,8 +3,10 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
-from contextlib import closing
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +23,16 @@ class Receipt:
     scope: str
     count: int
     sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    """One original event and its status at a particular saved edition."""
+
+    receipt: Receipt
+    position: int
+    event: Goal | Result
+    is_current: bool
 
 
 def _line(obj) -> bytes:
@@ -137,6 +149,11 @@ def save(graph: Lineage, path: Path | str) -> Receipt:
     return receipt
 
 
+def _output_hash(data: str, refs: tuple[str, ...]) -> int:
+    # Local inequality test only. A hit still requires exact content comparison.
+    return hash((data, refs))
+
+
 @dataclass(frozen=True, slots=True)
 class _ResultPosition:
     """Only the fields needed for dependency checks in a private replay."""
@@ -146,6 +163,13 @@ class _ResultPosition:
     inputs: tuple[tuple[str, str], ...]
     seq: int
     checksum: bytes
+    output_hash: int
+    db: sqlite3.Connection
+
+    def _matching_result(self, data: str, refs: tuple[str, ...]) -> Result | None:
+        if self.output_hash != _output_hash(data, refs):
+            return None
+        return self.load(self.db)._matching_result(data, refs)
 
     def load(self, db) -> Result:
         row = db.execute(
@@ -165,9 +189,10 @@ class _ResultPosition:
         )
 
 
-def _replay(selected, rows, *, overview_db=None):
+def _replay(selected, rows, *, overview_db=None, requested=None, index=None):
     graph = Lineage(selected.scope)
     keep_history = overview_db is None
+    found = {}
     previous = None
     i = 0
     for i, raw in enumerate(rows, start=1):
@@ -181,17 +206,10 @@ def _replay(selected, rows, *, overview_db=None):
                     else graph.set_goal(key, item["description"], needs=item["needs"])
                 )
             elif item["kind"] == "result":
-                # Only a same-key, still-current result can be a duplicate.
-                # Restore its exact contents before using normal record rules.
-                old = graph._current.get(key)
-                if isinstance(old, _ResultPosition):
-                    graph._current[key] = graph._last[key] = (
-                        previous
-                        if previous is not None
-                        and previous.key == key
-                        and previous.id == old.id
-                        else old.load(overview_db)
-                    )
+                if previous is not None and previous.key == key:
+                    old = graph._current.get(key)
+                    if old is not None and old.id == previous.id:
+                        graph._current[key] = graph._last[key] = previous
                 event = graph.record(
                     graph.begin(key),
                     json.loads(item["data"]),
@@ -203,19 +221,53 @@ def _replay(selected, rows, *, overview_db=None):
                 raise ValueError("event did not reproduce")
             if len(graph._events) != (i if keep_history else 1):
                 raise ValueError("repeated history event")
+            if index is not None:
+                index.execute(
+                    "INSERT INTO originals VALUES (?, ?, ?, ?)",
+                    (i, event.id, raw, _fingerprint(i, raw)),
+                )
+            if requested is not None and event.id in requested:
+                if event.id in found:
+                    raise ValueError("ambiguous event ID")
+                found[event.id] = (i, event)
             if not keep_history:
                 # Only this private temporary graph may drop replayed events.
                 graph._events.clear()
                 if isinstance(event, Result):
                     previous = event
                     graph._current[key] = graph._last[key] = _ResultPosition(
-                        event.id, key, event.inputs, i, hashlib.sha256(raw).digest()
+                        event.id,
+                        key,
+                        event.inputs,
+                        i,
+                        hashlib.sha256(raw).digest(),
+                        _output_hash(event.data, event.evidence),
+                        overview_db,
                     )
-        except (TypeError, KeyError, ValueError) as exc:
+        except (TypeError, KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise ValueError(f"invalid history event {i}") from exc
     if i != selected.count:
         raise ValueError("unexpected event count")
-    return graph if keep_history else graph.overview()
+    if keep_history:
+        return graph
+    if index is not None:
+        active = {g.id for g in graph._goals.values() if not g.withdrawn}
+        active.update(r.id for r in graph._current.values())
+        return frozenset(active)
+    if requested is None:
+        return graph.overview()
+    if len(found) != len(requested):
+        raise KeyError("event not found in this edition")
+    entries = []
+    for token in requested:
+        position, event = found[token]
+        if isinstance(event, Goal):
+            current = not event.withdrawn and graph._goals[event.key].id == token
+        else:
+            active = graph._current.get(event.key)
+            current = active is not None and active.id == token
+        entries.append(Entry(selected, position, event, current))
+    return tuple(entries)
 
 
 def restore(path: Path | str, receipt: Receipt | None = None) -> Lineage:
@@ -236,6 +288,34 @@ def restore(path: Path | str, receipt: Receipt | None = None) -> Lineage:
 
 def read_overview(path: Path | str, receipt: Receipt | None = None) -> Overview:
     """Check the entire archive and read one edition without retaining its log."""
+    return _read(path, receipt, None)
+
+
+def read_entries(
+    path: Path | str, receipt: Receipt, event_ids: Iterable[str]
+) -> tuple[Entry, ...]:
+    """Read exact IDs in request order. A missing event raises KeyError."""
+    if type(receipt) is not Receipt:
+        raise ValueError("a saved receipt is required")
+    return _read(path, receipt, _requested_ids(event_ids))
+
+
+def _requested_ids(event_ids):
+    if isinstance(event_ids, (str, bytes)):
+        raise TypeError("expected separate event IDs")
+    requested = {}
+    for token in event_ids:
+        if type(token) is not str or not re.fullmatch("[a-f0-9]{64}", token):
+            raise ValueError("expected a complete event ID")
+        if token in requested:
+            raise ValueError("duplicate event ID")
+        requested[token] = None
+    if not requested:
+        raise ValueError("at least one event ID is required")
+    return requested
+
+
+def _read(path, receipt, requested, *, index=None):
     if receipt is not None and (
         type(receipt) is not Receipt or type(receipt.count) is not int
     ):
@@ -253,4 +333,77 @@ def read_overview(path: Path | str, receipt: Receipt | None = None) -> Overview:
             "SELECT body FROM events WHERE seq > 0 AND seq <= ? ORDER BY seq",
             (selected.count,),
         )
-        return _replay(selected, (row[0] for row in cursor), overview_db=db)
+        return _replay(
+            selected,
+            (row[0] for row in cursor),
+            overview_db=db,
+            requested=requested,
+            index=index,
+        )
+
+
+def _fingerprint(position, raw):
+    h = hashlib.sha256(position.to_bytes(8))
+    h.update(raw)
+    return h.digest()
+
+
+def _indexed_entry(db, receipt, current, token):
+    row = db.execute(
+        "SELECT position, body, checksum FROM originals WHERE token = ?", (token,)
+    ).fetchone()
+    if row is None:
+        raise KeyError("event not found in this edition")
+    position, raw, checksum = row
+    if not 1 <= position <= receipt.count or _fingerprint(position, raw) != checksum:
+        raise ValueError("temporary entry changed")
+    item = json.loads(raw)
+    if item["id"] != token:
+        raise ValueError("temporary entry ID mismatch")
+    if item.pop("kind") == "goal":
+        item["needs"] = tuple(item["needs"])
+        event = Goal(**item)
+    else:
+        item["inputs"] = tuple(map(tuple, item["inputs"]))
+        item["evidence"] = tuple(item["evidence"])
+        event = Result(**item)
+    if _event(event) != raw:
+        raise ValueError("temporary entry did not reproduce")
+    return Entry(receipt, position, event, token in current)
+
+
+@contextmanager
+def open_entries(
+    path: Path | str, receipt: Receipt
+) -> Iterator[Callable[[Iterable[str]], tuple[Entry, ...]]]:
+    """Check once and query a private temporary copy on the calling thread.
+
+    The selected edition is copied to disk. The source is closed before yielding.
+    Use read_entries instead for one request or to avoid the temporary copy.
+    """
+    if type(receipt) is not Receipt:
+        raise ValueError("a saved receipt is required")
+    with (
+        TemporaryDirectory() as folder,
+        closing(sqlite3.connect(Path(folder) / "entries.sqlite3")) as index,
+    ):
+        with index:
+            index.execute(
+                "CREATE TABLE originals(position INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, "
+                "body BLOB NOT NULL, checksum BLOB NOT NULL)"
+            )
+            current = _read(path, receipt, None, index=index)
+        index.execute("PRAGMA query_only = ON")
+
+        def lookup(event_ids: Iterable[str]) -> tuple[Entry, ...]:
+            if current is None:
+                raise ValueError("entry lookup is closed")
+            return tuple(
+                _indexed_entry(index, receipt, current, token)
+                for token in _requested_ids(event_ids)
+            )
+
+        try:
+            yield lookup
+        finally:
+            current = None
