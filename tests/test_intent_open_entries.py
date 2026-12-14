@@ -146,6 +146,62 @@ def test_full_checksum_and_replay_required_before_yield(tmp_path, monkeypatch):
     assert path.read_bytes() == raw and list(tmp_path.iterdir()) == [path]
 
 
+def test_internal_fingerprint_failure_is_not_reported_as_source_damage(
+    tmp_path, monkeypatch
+):
+    g = Lineage("calendar")
+    goal = g.set_goal("time", "hours")
+    path = tmp_path / "calendar.db"
+    receipt = save(g, path)
+    raw = path.read_bytes()
+
+    def fail(*args):
+        raise TypeError("fingerprint failure")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(archive, "_fingerprint", fail)
+        with (
+            pytest.raises(TypeError, match="fingerprint failure"),
+            open_entries(path, receipt),
+        ):
+            pytest.fail("unexpected lookup")
+    assert raw == path.read_bytes()
+    assert read_entries(path, receipt, [goal.id])[0].event == goal
+
+
+def test_open_entries_keeps_one_snapshot_between_validation_and_replay(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "calendar.db"
+    g = Lineage("calendar")
+    first = g.set_goal("time", "hours")
+    receipt = save(g, path)
+    other = Lineage("calendar")
+    second = other.set_goal("time", "days")
+    lines = export_history(other).splitlines(keepends=True)
+    check = archive._editions
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        committed = []
+
+        def replace_after_validation(reader, rows=None):
+            yield from check(reader, rows)
+            assert reader.in_transaction
+            with writer:
+                writer.execute("UPDATE events SET body=? WHERE seq=1", (lines[1],))
+            committed.append(True)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(archive, "_editions", replace_after_validation)
+            with open_entries(path, receipt) as lookup:
+                assert committed == [True]
+                assert lookup([first.id])[0].event == first
+                with pytest.raises(KeyError):
+                    lookup([second.id])
+        with pytest.raises(ValueError, match="checksum"), open_entries(path, receipt):
+            pytest.fail("new reader did not see changed data")
+
+
 @pytest.mark.parametrize("column", ["body", "position", "token"])
 def test_corruption_of_temporary_row(tmp_path, monkeypatch, column):
     path = tmp_path / "history.db"
@@ -172,7 +228,7 @@ def test_corruption_of_temporary_row(tmp_path, monkeypatch, column):
     assert path.read_bytes() == raw
 
 
-def test_duplicate_id_consistently_rejected(tmp_path, monkeypatch):
+def test_requested_duplicate_id_consistently_rejected(tmp_path, monkeypatch):
     from intent_lineage import history
 
     monkeypatch.setattr(history, "_id", lambda *parts: "a" * 64)
@@ -188,6 +244,45 @@ def test_duplicate_id_consistently_rejected(tmp_path, monkeypatch):
         open_entries(path, receipt),
     ):
         pytest.fail("ambiguous edition opened")
+
+
+def test_unrequested_duplicate_is_checked_when_indexing_every_id(tmp_path, monkeypatch):
+    from intent_lineage import history
+
+    monkeypatch.setattr(
+        history, "_id", lambda *parts: ("a" if parts[2] == "first" else "b") * 64
+    )
+    g = Lineage("trip")
+    first = g.set_goal("first", "a")
+    g.set_goal("train", "b")
+    g.set_goal("bus", "c")
+    path = tmp_path / "trip.db"
+    receipt = save(g, path)
+    assert read_entries(path, receipt, [first.id])[0].event == first
+    with (
+        pytest.raises(ValueError, match="history event 3"),
+        open_entries(path, receipt),
+    ):
+        pytest.fail("ambiguous edition opened")
+
+
+def test_cannot_swap_rows_between_two_verified_temporary_copies(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    g = Lineage("trip")
+    goal = g.set_goal("train", "first")
+    path = tmp_path / "trip.db"
+    receipt = save(g, path)
+    with open_entries(path, receipt) as a:
+        source = next(tmp_path.glob("*/entries.sqlite3"))
+        with open_entries(path, receipt) as b:
+            (target,) = set(tmp_path.glob("*/entries.sqlite3")) - {source}
+            with closing(sqlite3.connect(source)) as db:
+                row = db.execute("SELECT * FROM originals").fetchone()
+            with closing(sqlite3.connect(target)) as db, db:
+                db.execute("REPLACE INTO originals VALUES(?,?,?,?)", row)
+            assert a([goal.id])[0].event == goal
+            with pytest.raises(ValueError, match="temporary entry"):
+                b([goal.id])
 
 
 def test_lookup_rejects_inconsistent_reconstruction(tmp_path, monkeypatch):

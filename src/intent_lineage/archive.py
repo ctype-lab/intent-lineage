@@ -221,11 +221,6 @@ def _replay(selected, rows, *, overview_db=None, requested=None, index=None):
                 raise ValueError("event did not reproduce")
             if len(graph._events) != (i if keep_history else 1):
                 raise ValueError("repeated history event")
-            if index is not None:
-                index.execute(
-                    "INSERT INTO originals VALUES (?, ?, ?, ?)",
-                    (i, event.id, raw, _fingerprint(i, raw)),
-                )
             if requested is not None and event.id in requested:
                 if event.id in found:
                     raise ValueError("ambiguous event ID")
@@ -244,8 +239,10 @@ def _replay(selected, rows, *, overview_db=None, requested=None, index=None):
                         _output_hash(event.data, event.evidence),
                         overview_db,
                     )
-        except (TypeError, KeyError, ValueError, sqlite3.IntegrityError) as exc:
+        except (TypeError, KeyError, ValueError) as exc:
             raise ValueError(f"invalid history event {i}") from exc
+        if index is not None:
+            index(i, event.id, raw)
     if i != selected.count:
         raise ValueError("unexpected event count")
     if keep_history:
@@ -342,20 +339,24 @@ def _read(path, receipt, requested, *, index=None):
         )
 
 
-def _fingerprint(position, raw):
-    h = hashlib.sha256(position.to_bytes(8))
+def _fingerprint(key, position, raw):
+    # Bind rows to one verified copy. Keep the per-copy key out of SQLite.
+    h = hashlib.blake2b(position.to_bytes(8, "big"), key=key, digest_size=32)
     h.update(raw)
     return h.digest()
 
 
-def _indexed_entry(db, receipt, current, token):
+def _indexed_entry(db, receipt, current, token, key):
     row = db.execute(
         "SELECT position, body, checksum FROM originals WHERE token = ?", (token,)
     ).fetchone()
     if row is None:
         raise KeyError("event not found in this edition")
     position, raw, checksum = row
-    if not 1 <= position <= receipt.count or _fingerprint(position, raw) != checksum:
+    if (
+        not 1 <= position <= receipt.count
+        or _fingerprint(key, position, raw) != checksum
+    ):
         raise ValueError("temporary entry changed")
     item = json.loads(raw)
     if item["id"] != token:
@@ -378,7 +379,8 @@ def open_entries(
 ) -> Iterator[Callable[[Iterable[str]], tuple[Entry, ...]]]:
     """Check once and query a private temporary copy on the calling thread.
 
-    The selected edition is copied to disk. The source is closed before yielding.
+    The default temporary filesystem may be RAM-backed. The source is closed
+    before yielding. Duplicate event IDs anywhere in the edition are rejected.
     Use read_entries instead for one request or to avoid the temporary copy.
     """
     if type(receipt) is not Receipt:
@@ -387,19 +389,30 @@ def open_entries(
         TemporaryDirectory() as folder,
         closing(sqlite3.connect(Path(folder) / "entries.sqlite3")) as index,
     ):
+        key = os.urandom(32)
+
+        def store(position, token, raw):
+            row = (position, token, raw, _fingerprint(key, position, raw))
+            try:
+                index.execute("INSERT INTO originals VALUES (?, ?, ?, ?)", row)
+            except sqlite3.IntegrityError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    raise
+                raise ValueError(f"invalid history event {position}") from exc
+
         with index:
             index.execute(
                 "CREATE TABLE originals(position INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, "
                 "body BLOB NOT NULL, checksum BLOB NOT NULL)"
             )
-            current = _read(path, receipt, None, index=index)
+            current = _read(path, receipt, None, index=store)
         index.execute("PRAGMA query_only = ON")
 
         def lookup(event_ids: Iterable[str]) -> tuple[Entry, ...]:
             if current is None:
                 raise ValueError("entry lookup is closed")
             return tuple(
-                _indexed_entry(index, receipt, current, token)
+                _indexed_entry(index, receipt, current, token, key)
                 for token in _requested_ids(event_ids)
             )
 
@@ -407,3 +420,4 @@ def open_entries(
             yield lookup
         finally:
             current = None
+            key = None
