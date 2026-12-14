@@ -1,0 +1,89 @@
+# Intent Lineage
+
+목표나 입력이 바뀌면 어떤 결과를 다시 계산해야 할까? Intent Lineage는 업무 사이의 의존 관계를 기록하고, 변경의 영향을 받은 결과를 표시하는 Python 라이브러리다. 이전 결과는 이력에 남는다. Python 3.12 이상에서 실행하며 런타임 의존성이 없다.
+
+## 설치
+
+[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.5.0)에서 설치 파일과 체크섬을 받을 수 있다.
+
+```sh
+python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.5.0/intent_lineage-0.5.0-py3-none-any.whl
+```
+
+## 입력이 달라진 결과 찾기
+
+배송 시간 세 건의 중앙값을 계산한 뒤, 표본 한 건을 정정해 보자.
+
+```python
+from statistics import median
+from intent_lineage import Lineage
+
+project = Lineage("delivery")
+project.set_goal("sample", "배송 시간 수집")
+project.set_goal("median", "중앙값 계산", needs=["sample"])
+project.record(project.begin("sample"), [5, 7, 48], evidence=["sheet-1"])
+ticket = project.begin("median")
+project.record(ticket, median(ticket.values["sample"]), evidence=["calc-1"])
+
+project.record(project.begin("sample"), [5, 12, 48], evidence=["sheet-2"])
+state = project.state("median")
+assert state.status == "stale"
+assert state.last.value == 7
+assert state.current is None
+assert state.changed_inputs == ("sample",)
+```
+
+`begin()`은 작업을 시작한 시점의 목표와 입력을 고정한다. 도중에 목표나 입력이 바뀌면 `record()`는 `StaleResult`를 발생시킨다. 호출자는 의존 관계를 선언하고, 실제 계산을 수행하며, 근거 참조를 제공한다. 라이브러리가 근거의 사실 여부를 판별하지는 않는다.
+
+| 상태 | 의미 |
+| --- | --- |
+| `ready` | 입력이 갖춰졌고 아직 결과가 없다 |
+| `current` | 현재 목표와 입력에 맞는 결과가 있다 |
+| `blocked` | 필요한 선행 결과가 없다 |
+| `stale` | 이전 결과가 있고 현재 목표나 입력으로 다시 계산해야 한다 |
+| `withdrawn` | 업무가 철회됐다 |
+
+## 이력은 보관하고 현재 업무만 읽기
+
+다음 코드는 앞의 예제에 이어 실행한다. 같은 파일에 새 판본을 추가한 후 이전 영수증으로 당시 화면을 다시 연다.
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from intent_lineage import export_history, read_overview, restore, save
+
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "delivery.sqlite3"
+    before = export_history(project)
+    receipt = save(project, path)
+
+    ticket = project.begin("median")
+    project.record(ticket, median(ticket.values["sample"]), evidence=["calc-2"])
+    save(project, path)
+    assert export_history(project).startswith(before)
+    assert export_history(restore(path, receipt)) == before
+
+    view = read_overview(path, receipt)
+    offset = 0
+    while offset is not None:
+        page = view.page(max_bytes=1024, offset=offset)
+        for row in json.loads(page.data)["rows"]:
+            print(row["key"], row["status"])
+        offset = page.next_offset
+```
+
+- `project.overview()`로 현재 목록을 고정한다. 보관본은 `read_overview(path)`로 최신 목록을 읽고, 영수증을 함께 주면 특정 시점을 읽는다. 목록을 넘길 때는 같은 객체를 사용한다.
+- 페이지 한도는 헤더와 행을 포함한 UTF-8 JSON 전체에 적용된다. 한 행도 들어가지 않으면 `PageTooSmall.required`로 필요한 최소 바이트 수를 확인할 수 있다. 철회한 업무는 상태별 건수에만 포함된다.
+- `read_overview()`는 파일 전체의 체크섬을 검증하고 같은 읽기 트랜잭션에서 선택한 시점까지 재생한다. 과거 본문을 전부 보유하지 않지만 읽기 시간은 이력 길이에 따라 늘어난다. 페이지 크기가 프로세스의 메모리 상한을 뜻하지는 않는다.
+- 장기 보관에는 영구 경로를 사용하고 영수증은 별도로 보관한다. `restore()`로 전체 프로젝트를 복원할 수 있다. 이전 판본에서 갈라진 이력을 저장할 때는 새 파일을 사용한다.
+
+## 예제와 테스트
+
+저장소 루트에서 다음 명령을 실행한다. [예제](examples/intent_workflows.py)는 회의 일정, 시간 표시 코드, 통계 계산을 다룬다.
+
+```sh
+python -m pip install . pytest
+python examples/intent_workflows.py
+python -m pytest -q
+```
