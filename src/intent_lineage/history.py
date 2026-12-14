@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Literal
 
+from .focus import Focus, Selection
 from .overview import Overview
 
 
@@ -144,6 +145,14 @@ class Lineage:
         with self._lock:
             return Overview._capture(self.scope, (self.state(k) for k in self._goals))
 
+    def focus(self, keys: Iterable[str]) -> Focus:
+        """Freeze named tasks and their transitive inputs at one point in time."""
+        roots = _names(keys)
+        if not roots:
+            raise ValueError("expected at least one task")
+        with self._lock:
+            return Focus._capture(self.scope, roots, self.state)
+
     def _invalidate(self, key: str):
         pending = [key]
         while pending:
@@ -232,8 +241,17 @@ class Lineage:
             last = self._last.get(key)
             return Ticket(goal, inputs, last.id if last else None)
 
-    def record(self, ticket: Ticket, value, *, evidence: Iterable[str]) -> Result:
-        """Publish once, rejecting stale inputs and conflicting completions."""
+    def record(
+        self,
+        ticket: Ticket,
+        value,
+        *,
+        evidence: Iterable[str],
+        focus: Focus | None = None,
+    ) -> Result:
+        """Publish once. Pass the original focus to also check what was read before begin()."""
+        if isinstance(focus, Selection):
+            raise TypeError("use selection.checked_focus(original) for recording")
         refs = _names(evidence)
         if not refs:
             raise ValueError("missing evidence")
@@ -247,11 +265,26 @@ class Lineage:
                 != ticket.inputs
             ):
                 raise StaleResult("goal or inputs changed")
+            if focus is not None and (
+                type(focus) is not Focus
+                or focus.scope != self.scope
+                or key not in focus.roots
+            ):
+                raise StaleResult("task outside focus")
             current = self._current.get(key)
-            if current:
-                match = current._matching_result(data, refs)
-                if match and ticket.previous in (match.previous, match.id):
-                    return match
+            match = current._matching_result(data, refs) if current else None
+            if focus is not None:
+                if any(k not in self._goals for k in focus.roots):
+                    raise StaleResult("focus changed")
+                now = self.focus(focus.roots)
+                if now != focus and not (
+                    match
+                    and ticket.previous == match.previous
+                    and focus._only_change(now, match)
+                ):
+                    raise StaleResult("focus changed")
+            if match and ticket.previous in (match.previous, match.id):
+                return match
             previous = self._last.get(key)
             if ticket.previous != (previous.id if previous else None):
                 raise StaleResult("another result was recorded")

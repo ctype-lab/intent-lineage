@@ -4,10 +4,10 @@
 
 ## 설치
 
-[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.7.1)에서 설치 파일과 체크섬을 받을 수 있다.
+[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.8.0)에서 설치 파일과 체크섬을 받을 수 있다.
 
 ```sh
-python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.7.1/intent_lineage-0.7.1-py3-none-any.whl
+python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.8.0/intent_lineage-0.8.0-py3-none-any.whl
 ```
 
 ## 입력이 달라진 결과 찾기
@@ -43,9 +43,68 @@ assert state.changed_inputs == ("sample",)
 | `stale` | 이전 결과가 있고 현재 목표나 입력으로 다시 계산해야 한다 |
 | `withdrawn` | 업무가 철회됐다 |
 
+## 작업을 재개할 때 필요한 항목만 읽기
+
+0.8.0부터 `focus()`로 시작 업무와 여기에 직간접적으로 필요한 입력을 한 시점에 고정할 수 있다. 다음 예제는 배송 시간의 정정 전후를 비교한다. 앞의 예제와 독립적으로 실행할 수 있다.
+
+```python
+from intent_lineage import Lineage
+
+delivery = Lineage("delivery")
+delivery.set_goal("time", "배송 시간 확인")
+delivery.set_goal("notice", "안내문 작성", needs=["time"])
+delivery.set_goal("ask", "수령 장소 확인")
+delivery.record(delivery.begin("time"), 11, evidence=["schedule-1"])
+roots = ["notice", "ask"]
+before = delivery.focus(roots).index()
+
+delivery.record(delivery.begin("time"), 13, evidence=["schedule-2"])
+now = delivery.focus(roots)
+diff = now.compare(before)
+assert diff.updated == ("time",)
+assert diff.open_roots == ("ask", "notice")
+
+part = now.select(["notice", "time"], snapshot=now.snapshot)
+print(part.render(limit=2048))
+hour = now.resolve("time", snapshot=part.snapshot)[1].value
+delivery.record(
+    delivery.begin("notice"), f"{hour}시 배송", evidence=["notice-1"],
+    focus=part.checked_focus(now),
+)
+```
+
+- `now.render(limit=...)`에는 범위 안의 모든 지시와 상태가 들어간다. `select()`는 지정한 행과 생략된 시작점·입력의 상태별 수를 제공한다. 시작점에 넣지 않고 의존 관계로도 연결하지 않은 업무는 범위에서 빠진다.
+- 한도는 기본적으로 출력의 UTF-8 바이트 수다. 전체 질문과 본문을 함께 세려면 `measure=lambda body: len(encode(question + body))`처럼 사용할 토크나이저를 넘긴다. 한도는 호출자가 정한다. 필수 지시와 상태가 들어가지 않으면 `FocusTooSmall.required`로 필요한 비용을 확인한다. 결과가 크면 값과 근거를 함께 생략하고 `result`에 `omitted`를 표시한다. 같은 시점의 `resolve()`로 다시 읽을 수 있다.
+- 선택한 시점의 전체 `Focus`를 `record(..., focus=...)`에 넘기면 화면에서 생략한 관련 항목의 변경도 검사한다. 다른 업무의 변경으로 `StaleResult`가 발생하면 최신 내용을 다시 읽고 계산한다. 이 검사는 기록할 때만 적용된다. 이후에도 결과를 무효화해야 하는 입력은 `needs`에 선언한다.
+
+### 일부만 확인한 뒤 이어 읽기
+
+위 예제에 이어 실행한다. 저장한 색인에 목표나 결과의 본문은 남지 않는다. `compare()`는 두 시점의 차이를 알려 준다. 각 편집의 이력이 필요하면 `history()`를 사용한다.
+
+```python
+view = delivery.focus(roots)
+progress = view.review(before)
+seen = view.select(["time"], snapshot=progress.snapshot)
+assert seen.items[0].current.value == 13
+progress = progress.acknowledge(seen)
+
+# 다른 작업을 마친 뒤 새로 읽어도 미확인 업무가 남는다.
+latest = delivery.focus(roots)
+progress = latest.review(progress)
+assert set(progress.pending) == {"ask", "notice"}
+remaining = latest.select(progress.pending, snapshot=progress.snapshot)
+assert {t.key: t.status for t in remaining.items} == {"ask": "ready", "notice": "current"}
+progress = progress.acknowledge(remaining)
+baseline = progress.completed()
+```
+
+이미 읽은 선택을 확인할 때는 그 `Selection`을 그대로 넘긴다. 필요한 값이나 근거를 읽지 못했으면 확인을 미룬다. 새 판본에서 이전 선택을 확인하려 하면 `StaleResult`가 발생한다. 범위에서 빠진 키는 `progress.removed`에 남는다. 이탈을 확인한 뒤에는 목록을 읽은 시점의 지문으로 `progress = progress.acknowledge_removed(keys, snapshot=seen_snapshot)`를 호출한다.
+
+두 목록이 비어야 `completed()`가 다음 비교의 기준 색인을 돌려준다. 위 예제의 `ask`는 확인 후에도 결과를 기다리는 상태다. 진척과 색인은 메모리에만 남는다. 프로세스를 종료하면 마지막으로 확인한 판본을 복원하여 다시 검토한다.
+
 ## 이력은 보관하고 현재 업무만 읽기
 
-다음 코드는 앞의 예제에 이어 실행한다. 같은 파일에 새 판본을 추가한 후 이전 영수증으로 당시 화면을 다시 연다.
+다음 코드는 첫 번째 중앙값 예제에 이어 실행한다. 같은 파일에 새 판본을 추가한 후 이전 영수증으로 당시 화면을 다시 연다.
 
 ```python
 import json

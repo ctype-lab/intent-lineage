@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -55,7 +56,7 @@ def export_history(graph: Lineage) -> bytes:
     return b"".join(_snapshot(graph))
 
 
-def _editions(db, rows=None):
+def _editions(db, visit=None):
     """Exhaust this iterator to check the entire archive, including its tail."""
     events = db.execute("SELECT seq, body FROM events ORDER BY seq")
     seq, header = next(events, (None, None))
@@ -69,8 +70,8 @@ def _editions(db, rows=None):
         or _line({"format": FORMAT, "scope": meta["scope"]}) != header
     ):
         raise ValueError("invalid history header")
-    if rows is not None:
-        rows.append(header)
+    if visit is not None:
+        visit(0, header)
     h = hashlib.sha256(header)
     done = -1
     expected_serial = 1
@@ -84,8 +85,8 @@ def _editions(db, rows=None):
             if seq != i or type(raw) is not bytes:
                 raise ValueError("missing or invalid history row")
             h.update(raw)
-            if rows is not None:
-                rows.append(raw)
+            if visit is not None:
+                visit(i, raw)
         if h.hexdigest() != checksum:
             raise ValueError("history checksum mismatch")
         yield Receipt(FORMAT, meta["scope"], count, checksum)
@@ -95,10 +96,20 @@ def _editions(db, rows=None):
         raise ValueError("missing final edition")
 
 
-def _inspect(db):
-    rows = []
-    receipts = list(_editions(db, rows))
-    return rows, receipts
+def _extension(db, snapshot):
+    matches = True
+
+    def compare(seq, raw):
+        nonlocal matches
+        if seq >= len(snapshot) or snapshot[seq] != raw:
+            matches = False
+
+    # Complete checksum and ordering checks even after a prefix mismatch.
+    for serial, edition in enumerate(_editions(db, compare), 1):
+        pass
+    if not matches:
+        raise ValueError("history does not extend this archive")
+    return edition.count + 1, serial + 1
 
 
 def _append(db, snapshot, receipt, start, serial):
@@ -108,7 +119,9 @@ def _append(db, snapshot, receipt, start, serial):
     db.execute(
         "INSERT INTO editions VALUES (?,?,?)", (serial, receipt.count, receipt.sha256)
     )
-    if _inspect(db)[1][-1] != receipt:
+    for latest in _editions(db):
+        pass
+    if latest != receipt:
         raise ValueError("stored edition differs from snapshot")
 
 
@@ -139,13 +152,9 @@ def save(graph: Lineage, path: Path | str) -> Receipt:
                 pass
     with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        rows, editions = _inspect(db)
-        if len(rows) > len(snapshot) or any(
-            snapshot[i] != raw for i, raw in enumerate(rows)
-        ):
-            raise ValueError("history does not extend this archive")
-        if len(rows) < len(snapshot):
-            _append(db, snapshot, receipt, len(rows), len(editions) + 1)
+        start, serial = _extension(db, snapshot)
+        if start < len(snapshot):
+            _append(db, snapshot, receipt, start, serial)
     return receipt
 
 
@@ -269,18 +278,23 @@ def _replay(selected, rows, *, overview_db=None, requested=None, index=None):
 
 def restore(path: Path | str, receipt: Receipt | None = None) -> Lineage:
     """Rebuild one saved edition from a consistent read transaction."""
+    valid = type(receipt) is Receipt and type(receipt.count) is int
+    rows = deque()
+
+    def retain(seq, raw):
+        if seq and (receipt is None or (valid and seq <= receipt.count)):
+            rows.append(raw)
+
     uri = Path(path).absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("BEGIN")
-        rows, editions = _inspect(db)
-    selected = editions[-1] if receipt is None else receipt
-    if (
-        type(selected) is not Receipt
-        or type(selected.count) is not int
-        or selected not in editions
-    ):
+        selected = None
+        for edition in _editions(db, retain):
+            if receipt is None or (valid and edition == receipt):
+                selected = edition
+    if selected is None:
         raise ValueError("unknown receipt")
-    return _replay(selected, (rows[i] for i in range(1, selected.count + 1)))
+    return _replay(selected, (rows.popleft() for _ in range(len(rows))))
 
 
 def read_overview(path: Path | str, receipt: Receipt | None = None) -> Overview:

@@ -10,11 +10,25 @@ from .archive import (
     restore,
     save,
 )
+from .focus import (
+    Focus,
+    FocusChanges,
+    FocusIndex,
+    FocusReview,
+    FocusTooSmall,
+    SelectedTask,
+    Selection,
+)
 from .history import Goal, Lineage, Result, StaleResult, State, Ticket
 from .overview import Overview, Page, PageTooSmall, TaskRow
 
 __all__ = [
     "Entry",
+    "Focus",
+    "FocusChanges",
+    "FocusIndex",
+    "FocusReview",
+    "FocusTooSmall",
     "Goal",
     "Lineage",
     "Overview",
@@ -22,6 +36,8 @@ __all__ = [
     "PageTooSmall",
     "Receipt",
     "Result",
+    "SelectedTask",
+    "Selection",
     "StaleResult",
     "State",
     "TaskRow",
