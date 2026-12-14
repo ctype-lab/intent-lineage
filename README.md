@@ -4,10 +4,10 @@
 
 ## 설치
 
-[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.5.0)에서 설치 파일과 체크섬을 받을 수 있다.
+[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.5.0.post1)에서 설치 파일과 체크섬을 받을 수 있다.
 
 ```sh
-python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.5.0/intent_lineage-0.5.0-py3-none-any.whl
+python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.5.0.post1/intent_lineage-0.5.0.post1-py3-none-any.whl
 ```
 
 ## 입력이 달라진 결과 찾기
@@ -87,3 +87,7 @@ python -m pip install . pytest
 python examples/intent_workflows.py
 python -m pytest -q
 ```
+
+## 라이선스
+
+Intent Lineage는 [Apache License 2.0](LICENSE)으로 배포한다. 휠과 소스 배포본에도 라이선스 원문을 포함한다.
