@@ -4,10 +4,10 @@
 
 ## 설치
 
-[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.8.0)에서 설치 파일과 체크섬을 받을 수 있다.
+[GitHub Releases](https://github.com/ctype-lab/intent-lineage/releases/tag/v0.8.1)에서 설치 파일과 체크섬을 받을 수 있다.
 
 ```sh
-python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.8.0/intent_lineage-0.8.0-py3-none-any.whl
+python -m pip install https://github.com/ctype-lab/intent-lineage/releases/download/v0.8.1/intent_lineage-0.8.1-py3-none-any.whl
 ```
 
 ## 입력이 달라진 결과 찾기
@@ -76,6 +76,22 @@ delivery.record(
 - `now.render(limit=...)`에는 범위 안의 모든 지시와 상태가 들어간다. `select()`는 지정한 행과 생략된 시작점·입력의 상태별 수를 제공한다. 시작점에 넣지 않고 의존 관계로도 연결하지 않은 업무는 범위에서 빠진다.
 - 한도는 기본적으로 출력의 UTF-8 바이트 수다. 전체 질문과 본문을 함께 세려면 `measure=lambda body: len(encode(question + body))`처럼 사용할 토크나이저를 넘긴다. 한도는 호출자가 정한다. 필수 지시와 상태가 들어가지 않으면 `FocusTooSmall.required`로 필요한 비용을 확인한다. 결과가 크면 값과 근거를 함께 생략하고 `result`에 `omitted`를 표시한다. 같은 시점의 `resolve()`로 다시 읽을 수 있다.
 - 선택한 시점의 전체 `Focus`를 `record(..., focus=...)`에 넘기면 화면에서 생략한 관련 항목의 변경도 검사한다. 다른 업무의 변경으로 `StaleResult`가 발생하면 최신 내용을 다시 읽고 계산한다. 이 검사는 기록할 때만 적용된다. 이후에도 결과를 무효화해야 하는 입력은 `needs`에 선언한다.
+
+### 반복 조회에서 지문 위치 고르기
+
+0.8.1부터 `Focus.render()`와 `Selection.render()`에 `snapshot_last=True`를 지정하면 최상위 `snapshot`을 `rows` 뒤에 둔다. 기본값은 `False`이고 기존 출력 순서를 유지한다.
+
+```python
+import json
+
+for context in (now, part):
+    original = context.render(limit=2048)
+    reordered = context.render(limit=2048, snapshot_last=True)
+    assert json.loads(original) == json.loads(reordered)
+    assert list(json.loads(reordered))[-1] == "snapshot"
+```
+
+지문이 바뀌어도 앞쪽 행이 같으면 공통 접두어가 더 길어질 수 있다. 실제 계산량은 입력 앞부분을 재사용하는 실행 환경과 변경 위치에 따라 달라진다. 기본 바이트 한도에서 두 배치의 길이는 같다. 사용자 지정 `measure`는 최종 순서로 비용을 계산하므로 토큰 한도에서 본문에 들어가는 결과가 달라질 수 있다.
 
 ### 일부만 확인한 뒤 이어 읽기
 

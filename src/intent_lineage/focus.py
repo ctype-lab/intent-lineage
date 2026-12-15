@@ -125,18 +125,22 @@ class Selection:
             raise StaleResult("different focus snapshot")
         return original
 
-    def render(self, *, limit: int, measure: Callable[[str], int] = _size) -> str:
-        """Show only the selected tasks. Direct dependencies are represented by counts."""
-        meta = _json(
-            {
-                "kind": "selection",
-                "scope": self.scope,
-                "snapshot": self.snapshot,
-                "omitted_roots": dict(self.omitted_roots),
-                "omitted_inputs": dict(self.omitted_inputs),
-            }
-        )
-        return _render(meta, self.items, limit, measure)
+    def render(
+        self,
+        *,
+        limit: int,
+        measure: Callable[[str], int] = _size,
+        snapshot_last: bool = False,
+    ) -> str:
+        """Show selected tasks with dependency counts. See Focus.render for layout."""
+        meta = {
+            "kind": "selection",
+            "scope": self.scope,
+            "snapshot": self.snapshot,
+            "omitted_roots": dict(self.omitted_roots),
+            "omitted_inputs": dict(self.omitted_inputs),
+        }
+        return _render(meta, self.items, limit, measure, snapshot_last)
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,19 +398,28 @@ class Focus:
             tuple(sorted(omitted_inputs.items())),
         )
 
-    def render(self, *, limit: int, measure: Callable[[str], int] = _size) -> str:
+    def render(
+        self,
+        *,
+        limit: int,
+        measure: Callable[[str], int] = _size,
+        snapshot_last: bool = False,
+    ) -> str:
         """Keep every instruction and status. Try whole results in breadth-first order.
 
         The default cost is UTF-8 bytes. A custom cost function must return the
         same nonnegative integer for the same text, including any prompt wrapper.
+        With snapshot_last=True, the snapshot follows the rows so changes to
+        the digest leave more of the text prefix intact. The cost function
+        sees that final order and may admit a different set of inline results.
         """
-        meta = _json(
-            {"scope": self.scope, "roots": self.roots, "snapshot": self.snapshot}
-        )
-        return _render(meta, self._rows, limit, measure)
+        meta = {"scope": self.scope, "roots": self.roots, "snapshot": self.snapshot}
+        return _render(meta, self._rows, limit, measure, snapshot_last)
 
 
-def _render(meta, rows, limit, measure):
+def _render(meta, rows, limit, measure, snapshot_last):
+    if type(snapshot_last) is not bool:
+        raise TypeError("snapshot_last must be a bool")
     if type(limit) is not int or limit < 1:
         raise ValueError("limit must be a positive integer")
 
@@ -416,11 +429,14 @@ def _render(meta, rows, limit, measure):
             raise ValueError("measure must return a nonnegative integer")
         return value
 
-    head = meta[:-1] + ',"rows":['
+    tail = (
+        '],"snapshot":' + _json(meta.pop("snapshot")) + "}" if snapshot_last else "]}"
+    )
+    head = _json(meta)[:-1] + ',"rows":['
     parts = [row._render(False) for row in rows]
 
     def assemble():
-        return head + ",".join(parts) + "]}"
+        return head + ",".join(parts) + tail
 
     used = cost(assemble())
     if used > limit:
